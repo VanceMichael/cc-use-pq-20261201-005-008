@@ -19,6 +19,7 @@ interface CustodyItem {
   readonly recordedCondition?: string;
   readonly status: 'awaiting-return' | 'overdue' | 'awaiting-inspection';
   readonly withdrawalNotice?: string;
+  readonly followUpPending?: boolean;
 }
 
 export function custodyTime(at: string, after: string, operation: string): void {
@@ -60,7 +61,8 @@ export function receiptLookup(view: View, actor: Actor, id: string) {
   if (!match) {
     return fail('not_found', 'Custody receipt was not recorded at this station', 404);
   }
-  const asset = present(view.assets.get(present(match.item.hold, 'Allocation').assetId), 'Asset');
+  const hold = present(match.item.hold, 'Allocation');
+  const asset = present(view.assets.get(present(hold.assetId, 'Allocation asset')), 'Asset');
   return {
     sequence: view.sequence, caseId: match.item.id, caseStatus: match.item.status,
     assetId: asset.id, serial: asset.serial, kind: match.kind, receipt: match.item[match.kind],
@@ -78,7 +80,8 @@ export function custodyDesk(view: View, actor: Actor, at: string) {
       continue;
     }
     const handed = present(item.handover, 'Handover record');
-    const asset = present(view.assets.get(present(item.hold, 'Allocation').assetId), 'Asset');
+    const hold = present(item.hold, 'Allocation');
+    const asset = present(view.assets.get(present(hold.assetId, 'Allocation asset')), 'Asset');
     const returned = item.returnReceipt;
     const status = returned ? 'awaiting-inspection' : handed.dueAt <= at ? 'overdue' : 'awaiting-return';
     items.push({
@@ -94,6 +97,8 @@ export function custodyDesk(view: View, actor: Actor, at: string) {
       recordedCondition: returned?.condition,
       status,
       withdrawalNotice: asset.withdrawal?.code,
+      followUpPending: (item.corrections ?? []).some(correction =>
+        correction.scope === 'follow-up' && correction.status === 'pending'),
     });
   }
   items.sort((left, right) => Number(Boolean(right.withdrawalNotice)) - Number(Boolean(left.withdrawalNotice)) ||

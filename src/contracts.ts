@@ -6,6 +6,7 @@ export type CaseStatus =
   | 'open'
   | 'assessed'
   | 'reserved'
+  | 'awaiting-replacement'
   | 'fitting'
   | 'on-loan'
   | 'returning'
@@ -19,6 +20,16 @@ export type AssetStatus =
   | 'maintenance'
   | 'retired';
 export type SlotStatus = 'available' | 'held' | 'used' | 'cancelled';
+
+export type CorrectionStatus = 'pending' | 'confirmed' | 'withdrawn';
+export type CorrectionScope = 'appointment' | 'follow-up';
+export type CorrectionDecision =
+  | 'retain-original'
+  | 'await-replacement'
+  | 'refit-required'
+  | 'fitting-retained'
+  | 'basis-updated'
+  | 'follow-up';
 
 export interface Actor {
   readonly id: string;
@@ -48,7 +59,12 @@ export interface Assessment extends FitProfile {
 }
 
 export interface Hold {
-  readonly assetId: string;
+  /**
+   * Present while a full allocation (equipment + appointment) is held.
+   * Omitted in the slot-only "awaiting-replacement" state, where the specialist
+   * appointment is kept for the family while a replacement asset is found.
+   */
+  readonly assetId?: string;
   readonly slotId: string;
   readonly assessmentRevision: number;
   readonly expiresAt: string;
@@ -60,6 +76,41 @@ export interface Fitting {
   readonly at: string;
   readonly satisfactory: boolean;
   readonly evidence: string;
+  readonly assessmentRevision?: number;
+}
+
+export interface Correction {
+  readonly id: string;
+  readonly caseId: string;
+  readonly station: string;
+  readonly seq: number;
+  readonly status: CorrectionStatus;
+  readonly scope: CorrectionScope;
+  readonly decision?: CorrectionDecision;
+  readonly reason: string;
+  readonly source: string;
+  /** The newly reported requirements, captured before verification. */
+  readonly profile: FitProfile;
+  readonly evidence?: string;
+  readonly reportedAt: string;
+  readonly reportedBy: string;
+  readonly reportedByRole: StaffRole;
+  /** Assessment revision that was the current basis when the report arrived. */
+  readonly basisRevision?: number;
+  readonly verifiedAt?: string;
+  readonly verifiedBy?: string;
+  readonly verificationNote?: string;
+  /** The measurements the assessor actually verified; defaults to `profile`. */
+  readonly verifiedProfile?: FitProfile;
+  /** New assessment revision created when an appointment-scope correction is confirmed. */
+  readonly assessmentRevision?: number;
+  readonly refitRequired?: boolean;
+  readonly fittingStillValid?: boolean;
+  readonly refitAt?: string;
+  readonly refitSatisfactory?: boolean;
+  readonly withdrawnAt?: string;
+  readonly withdrawnBy?: string;
+  readonly withdrawnReason?: string;
 }
 
 export interface Handover {
@@ -94,8 +145,17 @@ export interface CaseRecord {
   readonly status: CaseStatus;
   readonly version: number;
   readonly assessment?: Assessment;
+  /** Every superseded assessment basis, retained for traceability. */
+  readonly assessmentHistory?: readonly Assessment[];
   readonly hold?: Hold;
+  /** The latest effective fitting record (never erased by a correction). */
   readonly fitting?: Fitting;
+  /** Completed earlier fittings, preserved when an effective re-fitting is recorded. */
+  readonly fittingHistory?: readonly Fitting[];
+  /** Confirmed correction that must be followed by an effective re-fitting. */
+  readonly pendingRefitCorrectionId?: string;
+  /** Append-only assessment correction records for this case. */
+  readonly corrections?: readonly Correction[];
   readonly handover?: Handover;
   readonly returnReceipt?: ReturnReceipt;
   readonly closedAt?: string;
@@ -135,6 +195,7 @@ export interface EventMeta {
   readonly caseId?: string;
   readonly assetId?: string;
   readonly slotId?: string;
+  readonly correctionId?: string;
   readonly reason?: string;
 }
 
@@ -199,6 +260,17 @@ export function text(row: JsonObject, field: string, max = 200): string {
     return fail('invalid_field', 'Control characters in ' + field, 400);
   }
   return value;
+}
+
+export function optionalText(row: JsonObject, ...fields: readonly string[]): string | undefined {
+  for (const field of fields) {
+    const value = row[field];
+    if (value === undefined || value === null) {
+      continue;
+    }
+    return text(row, field);
+  }
+  return undefined;
 }
 
 export function key(row: JsonObject, field: string): string {

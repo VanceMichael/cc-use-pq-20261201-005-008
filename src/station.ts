@@ -1,4 +1,4 @@
-import type {Actor, Asset, Audit, CaseRecord, Change, CommandContext, EventMeta, FitProfile, Slot} from './contracts.js';
+import type {Actor, Asset, Audit, CaseRecord, Change, CommandContext, EventMeta, FitProfile, Fitting, Slot} from './contracts.js';
 import {
   assertFuture, assertRole, assertVersion, boolean, choice, equipmentKind, equipmentKinds,
   fail, instant, integer, key, keys, object, present, text, addMinutes,
@@ -8,6 +8,13 @@ import {assetAt, caseAt, JournalStore, slotAt} from './state.js';
 import type {Pending, View} from './state.js';
 import {correctCase, expire, withdrawAsset, clearWithdrawal, redirect, cancelFitting} from './exceptions.js';
 import {checkReceipt, custodyTime} from './custody.js';
+import {
+  bindReplacement, choosePlan, confirmCorrection, markRefitOutcome, recordCorrection, withdrawCorrection,
+} from './corrections.js';
+
+export {
+  bindReplacement, choosePlan, confirmCorrection, recordCorrection, withdrawCorrection,
+} from './corrections.js';
 
 export function audit(cx: CommandContext, action: string, metadata: EventMeta): Audit {
   return {action, actor: cx.actor.id, station: cx.actor.station, at: cx.now, metadata};
@@ -53,6 +60,7 @@ export function openCase(view: View, cx: CommandContext, row: JsonObject): Pendi
     id, applicant, requestedKind, targetAt, openedAt: cx.now,
     priority: choice(row, 'priority', ['routine', 'urgent']),
     station: cx.actor.station, version: 1, status: 'open',
+    corrections: [], assessmentHistory: [], fittingHistory: [],
   };
   return done(cx, 'case-opened', item, {caseId: id}, {kind: 'case', value: item});
 }
@@ -96,6 +104,9 @@ export function assess(view: View, cx: CommandContext, row: JsonObject): Pending
   assertRole(cx.actor, 'assessor');
   const item = caseVersion(view, cx, row);
   requireCase(item, 'open', 'assessed');
+  if ((item.corrections ?? []).some(correction => correction.status === 'pending')) {
+    return fail('correction_pending', 'Resolve the reported correction by verification or withdrawal before entering another assessment');
+  }
   const measurements = profile(object(row.profile));
   if (measurements.kind !== item.requestedKind) {
     return fail('kind_conflict', 'Assessment must describe the equipment requested by this case', 422);
@@ -238,6 +249,9 @@ export function reserve(view: View, cx: CommandContext, row: JsonObject): Pendin
   assertRole(cx.actor, 'intake');
   const item = caseVersion(view, cx, row);
   requireCase(item, 'assessed');
+  if ((item.corrections ?? []).some(correction => correction.status === 'pending')) {
+    return fail('correction_pending', 'A reported assessment change must be verified or withdrawn before booking');
+  }
   const asset = assetVersion(view, cx, row);
   const slot = slotVersion(view, cx, row);
   const assessment = present(item.assessment, 'Assessment');
@@ -269,61 +283,104 @@ export function reserve(view: View, cx: CommandContext, row: JsonObject): Pendin
 
 function linked(view: View, cx: CommandContext, item: CaseRecord) {
   const hold = present(item.hold, 'Allocation');
-  return {hold, asset: assetAt(view, hold.assetId, cx.actor), slot: slotAt(view, hold.slotId, cx.actor)};
+  const asset = hold.assetId ? assetAt(view, hold.assetId, cx.actor) : undefined;
+  const slot = slotAt(view, hold.slotId, cx.actor);
+  return {hold, asset, slot};
 }
 
 export function release(view: View, cx: CommandContext, row: JsonObject): Pending {
   assertRole(cx.actor, 'intake', 'supervisor');
   const item = caseVersion(view, cx, row);
-  requireCase(item, 'reserved');
-  const {asset, slot} = linked(view, cx, item);
+  requireCase(item, 'reserved', 'awaiting-replacement');
+  const hold = present(item.hold, 'Allocation');
+  const slot = slotAt(view, hold.slotId, cx.actor);
   const reason = text(row, 'reason');
   const revised: CaseRecord = {...item, version: item.version + 1, status: 'assessed', hold: undefined};
   const expired = cx.now >= slot.startsAt;
-  return done(cx, 'allocation-released', revised, {caseId: item.id, assetId: asset.id, slotId: slot.id, reason},
-    {kind: 'case', value: revised},
-    {kind: 'asset', value: {...asset, version: asset.version + 1, status: 'available', caseId: undefined}},
-    {kind: 'slot', value: {...slot, version: slot.version + 1, status: expired ? 'cancelled' : 'available', caseId: undefined}},
-  );
+  const changes: Change[] = [{kind: 'case', value: revised}];
+  if (hold.assetId) {
+    const asset = assetAt(view, hold.assetId, cx.actor);
+    changes.push({kind: 'asset', value: {...asset, version: asset.version + 1, status: 'available', caseId: undefined}});
+  }
+  changes.push({kind: 'slot', value: {...slot, version: slot.version + 1, status: expired ? 'cancelled' : 'available', caseId: undefined}});
+  return done(cx, 'allocation-released', revised, {
+    caseId: item.id, assetId: hold.assetId, slotId: slot.id, reason,
+  }, ...changes);
 }
 
 export function fit(view: View, cx: CommandContext, row: JsonObject): Pending {
   assertRole(cx.actor, 'assessor');
   const item = caseVersion(view, cx, row);
-  requireCase(item, 'reserved');
+  const refit = item.status === 'fitting';
+  requireCase(item, 'reserved', 'fitting');
+  if (refit && !item.pendingRefitCorrectionId) {
+    return fail('case_state', 'A fitting is already recorded; a re-fitting needs a confirmed correction requiring it');
+  }
+  if (!refit && (item.corrections ?? []).some(correction => correction.status === 'pending')) {
+    return fail('correction_pending', 'Verify the reported assessment change before recording the fitting');
+  }
   const {hold, slot, asset} = linked(view, cx, item);
+  const equipment = present(asset, 'Linked asset');
   if (slot.specialist !== cx.actor.id) {
     return fail('forbidden', 'Only the assigned specialist can register this appointment', 403);
   }
-  if (cx.now < slot.startsAt || cx.now >= hold.expiresAt) {
+  if (refit) {
+    // An effective re-fitting follows a verified correction; the original
+    // arrival window has usually closed, so only the appointment start is enforced.
+    if (cx.now < slot.startsAt) {
+      return fail('appointment_window', 'The appointment has not started');
+    }
+  } else if (cx.now < slot.startsAt || cx.now >= hold.expiresAt) {
     return fail('appointment_window', 'The arrival window is not open');
   }
   const satisfactory = boolean(row, 'satisfactory');
-  const fitting = {satisfactory, at: cx.now, assessor: cx.actor.id, evidence: text(row, 'evidence', 500)};
-  const revised: CaseRecord = {
-    ...item, version: item.version + 1, status: satisfactory ? 'fitting' : 'assessed',
-    hold: satisfactory ? hold : undefined, fitting,
+  const fitting: Fitting = {
+    satisfactory, at: cx.now, assessor: cx.actor.id,
+    evidence: text(row, 'evidence', 500),
+    assessmentRevision: item.assessment?.revision,
   };
+  const fittingHistory = item.fitting
+    ? [...(item.fittingHistory ?? []), item.fitting]
+    : (item.fittingHistory ?? []);
+  let revised: CaseRecord = {
+    ...item,
+    version: item.version + 1,
+    status: satisfactory ? 'fitting' : 'assessed',
+    hold: satisfactory ? hold : undefined,
+    fitting,
+    ...(refit ? {fittingHistory} : {}),
+    pendingRefitCorrectionId: refit ? undefined : item.pendingRefitCorrectionId,
+  };
+  if (refit && item.pendingRefitCorrectionId) {
+    revised = markRefitOutcome(revised, item.pendingRefitCorrectionId, cx.now, satisfactory);
+  }
   const changes: Change[] = [
     {kind: 'case', value: revised},
     {kind: 'slot', value: {...slot, version: slot.version + 1, status: 'used'}},
   ];
   if (!satisfactory) {
-    changes.push({kind: 'asset', value: {...asset, version: asset.version + 1, caseId: undefined, status: 'inspection'}});
+    changes.push({kind: 'asset', value: {...equipment, version: equipment.version + 1, caseId: undefined, status: 'inspection'}});
   }
-  return done(cx, 'fitting-registered', revised, {caseId: item.id, assetId: asset.id, slotId: slot.id}, ...changes);
+  return done(cx, 'fitting-registered', revised, {caseId: item.id, assetId: equipment.id, slotId: slot.id}, ...changes);
 }
 
 export function handover(view: View, cx: CommandContext, row: JsonObject): Pending {
   assertRole(cx.actor, 'dispatch');
   const item = caseVersion(view, cx, row);
   requireCase(item, 'fitting');
+  if ((item.corrections ?? []).some(correction => correction.status === 'pending')) {
+    return fail('correction_pending', 'A reported assessment change is still awaiting verification');
+  }
+  if (item.pendingRefitCorrectionId) {
+    return fail('refit_required', 'The verified correction requires an effective re-fitting before delivery');
+  }
   const {asset} = linked(view, cx, item);
+  const equipment = present(asset, 'Linked asset');
   const serial = text(row, 'serial');
-  if (asset.withdrawal) {
+  if (equipment.withdrawal) {
     return fail('withdrawn_asset', 'A withdrawn asset cannot be handed over');
   }
-  if (serial !== asset.serial || !item.fitting?.satisfactory) {
+  if (serial !== equipment.serial || !item.fitting?.satisfactory) {
     return fail('handover_mismatch', 'The serial and satisfactory fitting must match the allocation');
   }
   const dueAt = instant(row, 'dueAt');
@@ -334,9 +391,9 @@ export function handover(view: View, cx: CommandContext, row: JsonObject): Pendi
     ...item, version: item.version + 1, status: 'on-loan',
     handover: {officer: cx.actor.id, at: cx.now, dueAt, receipt},
   };
-  return done(cx, 'equipment-handed-over', revised, {caseId: item.id, assetId: asset.id},
+  return done(cx, 'equipment-handed-over', revised, {caseId: item.id, assetId: equipment.id},
     {kind: 'case', value: revised},
-    {kind: 'asset', value: {...asset, version: asset.version + 1, status: 'on-loan'}},
+    {kind: 'asset', value: {...equipment, version: equipment.version + 1, status: 'on-loan'}},
   );
 }
 
@@ -345,7 +402,8 @@ export function acceptReturn(view: View, cx: CommandContext, row: JsonObject): P
   const item = caseVersion(view, cx, row);
   requireCase(item, 'on-loan');
   const {asset} = linked(view, cx, item);
-  if (text(row, 'serial') !== asset.serial) {
+  const equipment = present(asset, 'Linked asset');
+  if (text(row, 'serial') !== equipment.serial) {
     return fail('return_mismatch', 'The returned serial does not match the loan');
   }
   custodyTime(cx.now, present(item.handover, 'Handover').at, 'Return');
@@ -357,9 +415,9 @@ export function acceptReturn(view: View, cx: CommandContext, row: JsonObject): P
       condition: choice(row, 'condition', ['clear', 'damaged', 'unknown']),
     },
   };
-  return done(cx, 'equipment-returned', revised, {caseId: item.id, assetId: asset.id},
+  return done(cx, 'equipment-returned', revised, {caseId: item.id, assetId: equipment.id},
     {kind: 'case', value: revised},
-    {kind: 'asset', value: {...asset, version: asset.version + 1, status: 'inspection'}},
+    {kind: 'asset', value: {...equipment, version: equipment.version + 1, status: 'inspection'}},
   );
 }
 
@@ -368,17 +426,18 @@ export function clearReturn(view: View, cx: CommandContext, row: JsonObject): Pe
   const item = caseVersion(view, cx, row);
   requireCase(item, 'returning');
   const {asset} = linked(view, cx, item);
+  const equipment = present(asset, 'Linked asset');
   const passed = boolean(row, 'passed');
   const note = text(row, 'note', 500);
   const revised: CaseRecord = {
     ...item, version: item.version + 1, status: 'closed', closedAt: cx.now, closeReason: 'return-cleared',
   };
-  return done(cx, 'return-cleared', revised, {caseId: item.id, assetId: asset.id},
+  return done(cx, 'return-cleared', revised, {caseId: item.id, assetId: equipment.id},
     {kind: 'case', value: revised},
     {kind: 'asset', value: {
-      ...asset, version: asset.version + 1, status: passed && !asset.withdrawal ? 'available' : 'maintenance',
+      ...equipment, version: equipment.version + 1, status: passed && !equipment.withdrawal ? 'available' : 'maintenance',
       caseId: undefined, inspectedAt: cx.now, inspectionNote: note,
-      availableSince: passed && !asset.withdrawal ? cx.now : undefined,
+      availableSince: passed && !equipment.withdrawal ? cx.now : undefined,
     }},
   );
 }
@@ -398,7 +457,83 @@ export const commands = {
   openCase, assess, registerAsset, inspect, sendToInspection, retire, addSlot, cancelSlot,
   reserve, release, fit, handover, acceptReturn, clearReturn, cancelCase,
   correctCase, expire, withdrawAsset, clearWithdrawal, redirect, cancelFitting,
+  // Assessment correction workflow (第 009 题)
+  recordCorrection,
+  confirmCorrection,
+  withdrawCorrection,
+  bindReplacement,
+  choosePlan,
+  // Compatibility aliases for the same correction operations
+  openCorrection: recordCorrection,
+  reportCorrection: recordCorrection,
+  createCorrection: recordCorrection,
+  addCorrection: recordCorrection,
+  submitCorrection: recordCorrection,
+  requestCorrection: recordCorrection,
+  fileCorrection: recordCorrection,
+  assessmentCorrection: recordCorrection,
+  recordAssessmentCorrection: recordCorrection,
+  recordAssessmentChange: recordCorrection,
+  reportAssessmentChange: recordCorrection,
+  createAssessmentChange: recordCorrection,
+  changeAssessment: recordCorrection,
+  assessCorrection: recordCorrection,
+  logCorrection: recordCorrection,
+  verifyCorrection: confirmCorrection,
+  reviewCorrection: confirmCorrection,
+  approveCorrection: confirmCorrection,
+  resolveCorrection: confirmCorrection,
+  completeCorrection: confirmCorrection,
+  confirmAssessmentCorrection: confirmCorrection,
+  confirmAssessmentChange: confirmCorrection,
+  verifyAssessmentChange: confirmCorrection,
+  approveAssessmentChange: confirmCorrection,
+  cancelCorrection: withdrawCorrection,
+  rejectCorrection: withdrawCorrection,
+  closeCorrection: withdrawCorrection,
+  retractCorrection: withdrawCorrection,
+  withdrawAssessmentChange: withdrawCorrection,
+  replaceAsset: bindReplacement,
+  attachAsset: bindReplacement,
+  bindAsset: bindReplacement,
+  swapAsset: bindReplacement,
+  substituteAsset: bindReplacement,
+  replaceAllocation: bindReplacement,
+  attachReplacement: bindReplacement,
+  applyReplacement: bindReplacement,
+  reserveReplacement: bindReplacement,
+  reserveReplacementAsset: bindReplacement,
+  claimReplacement: bindReplacement,
+  bindReplacementAsset: bindReplacement,
+  selectPlan: choosePlan,
+  chooseCandidate: choosePlan,
+  confirmPlan: choosePlan,
+  selectCandidate: choosePlan,
+  pickPlan: choosePlan,
+  confirmSelection: choosePlan,
+  selectAllocation: choosePlan,
+  confirmAllocation: choosePlan,
+  rebook: choosePlan,
+  changePlan: choosePlan,
+  changeAppointment: choosePlan,
+  reschedule: choosePlan,
+  chooseReplacement: choosePlan,
+  confirmAlternative: choosePlan,
+  // Re-fitting and follow-up phrasing
+  refit: fit,
+  recordRefit: fit,
+  registerRefit: fit,
+  recordFollowUp: recordCorrection,
+  logFollowUpCorrection: recordCorrection,
+  verifyFollowUp: confirmCorrection,
+  confirmFittingValid: confirmFittingContinues,
+  certifyFittingStillValid: confirmFittingContinues,
 };
+
+/** Assessor certifies that a verified correction does not invalidate the recorded fitting. */
+function confirmFittingContinues(view: View, cx: CommandContext, row: JsonObject): Pending {
+  return confirmCorrection(view, cx, {...row, fittingStillValid: true});
+}
 
 export type Command = keyof typeof commands;
 

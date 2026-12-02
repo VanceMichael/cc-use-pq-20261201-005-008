@@ -1,4 +1,4 @@
-import type {Actor, Asset, CaseRecord, EquipmentKind, Slot} from './contracts.js';
+import type {Actor, Asset, CaseRecord, Correction, CorrectionStatus, EquipmentKind, Slot} from './contracts.js';
 import {assertRole, fail} from './contracts.js';
 import {mismatch} from './station.js';
 import type {View} from './state.js';
@@ -17,6 +17,17 @@ export interface Candidate {
   readonly spareWidthMm: number;
 }
 
+export interface RetainedSlotView {
+  readonly slotId: string;
+  readonly slotVersion: number;
+  readonly startsAt: string;
+  readonly endsAt: string;
+  readonly specialist: string;
+  readonly status: Slot['status'];
+  readonly expiresAt: string;
+  readonly commitmentExpired: boolean;
+}
+
 export interface PlanningResult {
   readonly asOf: string;
   readonly sequence: number;
@@ -24,6 +35,10 @@ export interface PlanningResult {
   readonly caseVersion: number;
   readonly assessmentRevision: number;
   readonly candidates: readonly Candidate[];
+  /** The slot still kept for the family while a replacement is arranged. */
+  readonly retained: RetainedSlotView | null;
+  /** Compatible currently-available assets that can be bound into the retained slot. */
+  readonly retainedCandidates: readonly Candidate[];
   readonly assetIssues: Readonly<Record<string, number>>;
   readonly appointmentIssues: Readonly<Record<string, number>>;
   readonly truncated: boolean;
@@ -54,8 +69,8 @@ export function candidatePlans(view: View, actor: Actor, id: string, at: string,
   assertRole(actor, 'intake', 'assessor', 'supervisor');
   const item = caseAt(view, id, actor);
   const assessment = item.assessment;
-  if (item.status !== 'assessed' || !assessment) {
-    return fail('case_state', 'Candidates need a current assessment and no allocation');
+  if ((item.status !== 'assessed' && item.status !== 'awaiting-replacement') || !assessment) {
+    return fail('case_state', 'Candidates need a current assessment and no complete allocation');
   }
   if (!Number.isSafeInteger(maximum) || maximum < 1 || maximum > 100) {
     return fail('invalid_limit', 'Plan limit must be between 1 and 100', 400);
@@ -118,12 +133,122 @@ export function candidatePlans(view: View, actor: Actor, id: string, at: string,
       });
     }
   }
+
+  let retained: RetainedSlotView | null = null;
+  const retainedCandidates: Candidate[] = [];
+  if (item.status === 'awaiting-replacement' && item.hold) {
+    const retainedSlot = view.slots.get(item.hold.slotId);
+    if (retainedSlot && retainedSlot.station === actor.station) {
+      retained = {
+        slotId: retainedSlot.id,
+        slotVersion: retainedSlot.version,
+        startsAt: retainedSlot.startsAt,
+        endsAt: retainedSlot.endsAt,
+        specialist: retainedSlot.specialist,
+        status: retainedSlot.status,
+        expiresAt: item.hold.expiresAt,
+        commitmentExpired: item.hold.expiresAt <= at,
+      };
+      for (const asset of assets) {
+        retainedCandidates.push({
+          assetId: asset.id,
+          assetVersion: asset.version,
+          slotId: retainedSlot.id,
+          slotVersion: retainedSlot.version,
+          startsAt: retainedSlot.startsAt,
+          endsAt: retainedSlot.endsAt,
+          specialist: retainedSlot.specialist,
+          spareWidthMm: asset.widthMm - assessment.minWidthMm,
+        });
+      }
+    }
+  }
+
   return {
     asOf: at, sequence: view.sequence, caseId: item.id, caseVersion: item.version,
     assessmentRevision: assessment.revision, candidates: plans,
+    retained, retainedCandidates: retainedCandidates.slice(0, maximum),
     assetIssues: countSort(assetIssues), appointmentIssues: countSort(appointmentIssues),
     truncated: assets.length * slots.length > maximum,
   };
+}
+
+export interface CaseGuidance {
+  readonly nextAction: string;
+  readonly blockingCode?: string;
+  readonly blockingReason?: string;
+  readonly activeCorrectionId?: string;
+  readonly correctionStatus?: CorrectionStatus;
+  readonly correctionScope?: Correction['scope'];
+  readonly commitmentExpired?: boolean;
+}
+
+export function caseGuidance(item: CaseRecord, at: string, role?: Actor['role']): CaseGuidance {
+  const corrections = item.corrections ?? [];
+  const pending = [...corrections].reverse().find(correction => correction.status === 'pending');
+  const commitmentExpired = Boolean(item.hold && item.hold.expiresAt <= at);
+
+  if (pending) {
+    if (pending.scope === 'follow-up') {
+      return {
+        nextAction: role === 'assessor' || role === 'supervisor' ? 'verify-follow-up-correction' : 'follow-up-awaiting-verification',
+        activeCorrectionId: pending.id, correctionStatus: 'pending', correctionScope: 'follow-up',
+        commitmentExpired,
+      };
+    }
+    return {
+      nextAction: role === 'assessor' || role === 'supervisor' ? 'verify-correction' : 'await-correction-verification',
+      blockingCode: 'correction_pending',
+      blockingReason: `Correction ${pending.id} is awaiting verification; the original basis cannot be used for fitting or handover`,
+      activeCorrectionId: pending.id, correctionStatus: 'pending', correctionScope: 'appointment',
+      commitmentExpired,
+    };
+  }
+
+  if (item.status === 'awaiting-replacement') {
+    return {
+      nextAction: role === 'intake' || role === 'supervisor'
+        ? 'bind-replacement-or-choose-plan'
+        : 'await-replacement',
+      blockingCode: commitmentExpired ? 'commitment_expired' : undefined,
+      blockingReason: commitmentExpired
+        ? 'The original commitment window has expired; expire the reservation or confirm a re-selected plan'
+        : 'The specialist slot is retained; bind a matching replacement asset or confirm another plan',
+      correctionStatus: 'confirmed', correctionScope: 'appointment', commitmentExpired,
+    };
+  }
+
+  if (item.pendingRefitCorrectionId) {
+    return {
+      nextAction: role === 'assessor' || role === 'supervisor' ? 'record-refit' : 'wait-for-refit',
+      blockingCode: 'refit_required',
+      blockingReason: `Correction ${item.pendingRefitCorrectionId} requires an effective re-fitting before handover`,
+      activeCorrectionId: item.pendingRefitCorrectionId,
+      correctionStatus: 'confirmed', correctionScope: 'appointment', commitmentExpired,
+    };
+  }
+
+  switch (item.status) {
+    case 'open':
+      return {nextAction: 'assess'};
+    case 'assessed':
+      return {nextAction: 'find-equipment-and-appointment'};
+    case 'reserved':
+      return {
+        nextAction: commitmentExpired ? 'expire-reservation' : 'record-fitting-or-release',
+        blockingCode: commitmentExpired ? 'commitment_expired' : undefined,
+        blockingReason: commitmentExpired ? 'The arrival window has elapsed; expire the reservation or renew arrangements' : undefined,
+        commitmentExpired,
+      };
+    case 'fitting':
+      return {nextAction: 'record-handover'};
+    case 'on-loan':
+      return {nextAction: 'receive-equipment'};
+    case 'returning':
+      return {nextAction: 'check-return'};
+    default:
+      return {nextAction: 'none'};
+  }
 }
 
 export interface WorkCard {
@@ -137,56 +262,47 @@ export interface WorkCard {
   readonly nextAction: string;
   readonly deadline: string;
   readonly overdue: boolean;
+  readonly blockingCode?: string;
+  readonly blockingReason?: string;
+  readonly correctionId?: string;
+  readonly correctionStatus?: CorrectionStatus;
 }
 
-function workCard(item: CaseRecord, at: string): WorkCard {
+function workCard(item: CaseRecord, at: string, role?: Actor['role']): WorkCard {
   const status = item.status;
   let deadline = item.targetAt;
-  let nextAction: string;
-  switch (status) {
-    case 'open':
-      nextAction = 'assess';
-      break;
-    case 'assessed':
-      nextAction = 'find-equipment-and-appointment';
-      break;
-    case 'reserved':
-      nextAction = 'record-fitting-or-release';
-      deadline = item.hold?.expiresAt ?? deadline;
-      break;
-    case 'fitting':
-      nextAction = 'record-handover';
-      break;
-    case 'on-loan':
-      nextAction = 'receive-equipment';
-      deadline = item.handover?.dueAt ?? deadline;
-      break;
-    case 'returning':
-      nextAction = 'check-return';
-      break;
-    default:
-      nextAction = 'none';
+  const guidance = caseGuidance(item, at, role);
+  if (status === 'reserved' || status === 'awaiting-replacement') {
+    deadline = item.hold?.expiresAt ?? deadline;
+  }
+  if (status === 'on-loan') {
+    deadline = item.handover?.dueAt ?? deadline;
   }
   return {
     id: item.id, status, priority: item.priority, targetAt: item.targetAt,
     kind: item.requestedKind, openedAt: item.openedAt, version: item.version,
-    nextAction, deadline, overdue: nextAction !== 'none' && deadline <= at,
+    nextAction: guidance.nextAction, deadline,
+    overdue: guidance.nextAction !== 'none' && deadline <= at,
+    blockingCode: guidance.blockingCode,
+    blockingReason: guidance.blockingReason,
+    correctionId: guidance.activeCorrectionId,
+    correctionStatus: guidance.correctionStatus,
   };
 }
 
 const byRole: Readonly<Record<Actor['role'], readonly CaseRecord['status'][]>> = {
-  assessor: ['open', 'reserved'],
-  intake: ['open', 'assessed', 'reserved'],
+  assessor: ['open', 'reserved', 'awaiting-replacement', 'fitting'],
+  intake: ['open', 'assessed', 'reserved', 'awaiting-replacement'],
   dispatch: ['fitting', 'on-loan'],
   stock: ['returning'],
-  supervisor: ['open', 'assessed', 'reserved', 'fitting', 'on-loan', 'returning'],
+  supervisor: ['open', 'assessed', 'reserved', 'awaiting-replacement', 'fitting', 'on-loan', 'returning'],
 };
 
 export function workQueue(view: View, actor: Actor, at: string): WorkCard[] {
   const statuses = byRole[actor.role];
   return [...view.cases.values()]
     .filter(item => item.station === actor.station && statuses.includes(item.status))
-    .map(item => workCard(item, at))
+    .map(item => workCard(item, at, actor.role))
     .sort((left, right) =>
       Number(right.overdue) - Number(left.overdue) ||
       Number(right.priority === 'urgent') - Number(left.priority === 'urgent') ||
@@ -195,14 +311,57 @@ export function workQueue(view: View, actor: Actor, at: string): WorkCard[] {
       natural.compare(left.id, right.id));
 }
 
+function basisSource(item: CaseRecord): string {
+  const revision = item.assessment?.revision;
+  const viaCorrection = (item.corrections ?? []).find(correction =>
+    correction.status === 'confirmed' && correction.assessmentRevision === revision);
+  return viaCorrection ? 'correction:' + viaCorrection.id : 'assessment';
+}
+
 export function caseDetail(view: View, actor: Actor, id: string, at: string) {
   const item = caseAt(view, id, actor);
   const {reference, contactChannel, district} = item.applicant;
   const contact = actor.role === 'intake' || actor.role === 'dispatch';
+  const guidance = caseGuidance(item, at, actor.role);
+  const allCorrections = item.corrections ?? [];
+  const activeCorrection = [...allCorrections].reverse().find(correction => correction.status === 'pending')
+    ?? (item.pendingRefitCorrectionId
+      ? allCorrections.find(correction => correction.id === item.pendingRefitCorrectionId)
+      : undefined)
+    ?? allCorrections[allCorrections.length - 1];
+  let retainedSlot: RetainedSlotView | null = null;
+  if (item.status === 'awaiting-replacement' && item.hold) {
+    const slot = view.slots.get(item.hold.slotId);
+    if (slot) {
+      retainedSlot = {
+        slotId: slot.id, slotVersion: slot.version, startsAt: slot.startsAt, endsAt: slot.endsAt,
+        specialist: slot.specialist, status: slot.status, expiresAt: item.hold.expiresAt,
+        commitmentExpired: item.hold.expiresAt <= at,
+      };
+    }
+  }
   return {
-    ...workCard(item, at),
+    ...workCard(item, at, actor.role),
     applicant: contact ? {reference, contactChannel, district} : {reference, district},
     assessment: item.assessment,
+    currentBasis: item.assessment ? {
+      revision: item.assessment.revision,
+      source: basisSource(item),
+      profile: {
+        kind: item.assessment.kind,
+        minWidthMm: item.assessment.minWidthMm,
+        maxWidthMm: item.assessment.maxWidthMm,
+        loadKg: item.assessment.loadKg,
+        requiredFeatures: item.assessment.requiredFeatures,
+      },
+    } : null,
+    corrections: item.corrections ?? [],
+    activeCorrection: activeCorrection ?? null,
+    assessmentHistory: item.assessmentHistory ?? [],
+    fittingHistory: item.fittingHistory ?? [],
+    pendingRefitCorrectionId: item.pendingRefitCorrectionId,
+    guidance,
+    retainedSlot,
     hold: item.hold,
     fitting: item.fitting,
     handover: item.handover,
@@ -210,6 +369,62 @@ export function caseDetail(view: View, actor: Actor, id: string, at: string) {
     closedAt: item.closedAt,
     closeReason: item.closeReason,
   };
+}
+
+export function caseCorrections(view: View, actor: Actor, id: string) {
+  const item = caseAt(view, id, actor);
+  return {
+    caseId: item.id, caseVersion: item.version, caseStatus: item.status, sequence: view.sequence,
+    items: item.corrections ?? [],
+  };
+}
+
+export interface CorrectionRow extends Correction {
+  readonly caseStatus: CaseRecord['status'];
+  readonly caseVersion: number;
+}
+
+export function listCorrections(
+  view: View,
+  actor: Actor,
+  filter: {status?: CorrectionStatus; scope?: Correction['scope']} = {},
+): {sequence: number; items: readonly CorrectionRow[]} {
+  const items: CorrectionRow[] = [];
+  for (const item of view.cases.values()) {
+    if (item.station !== actor.station) {
+      continue;
+    }
+    for (const correction of item.corrections ?? []) {
+      if (filter.status && correction.status !== filter.status) {
+        continue;
+      }
+      if (filter.scope && correction.scope !== filter.scope) {
+        continue;
+      }
+      items.push({...correction, caseStatus: item.status, caseVersion: item.version});
+    }
+  }
+  items.sort((left, right) =>
+    left.reportedAt.localeCompare(right.reportedAt) ||
+    natural.compare(left.caseId, right.caseId) ||
+    left.seq - right.seq);
+  return {sequence: view.sequence, items};
+}
+
+export function correctionLookup(view: View, actor: Actor, id: string) {
+  for (const item of view.cases.values()) {
+    if (item.station !== actor.station) {
+      continue;
+    }
+    const correction = (item.corrections ?? []).find(row => row.id === id);
+    if (correction) {
+      return {
+        sequence: view.sequence, caseId: item.id, caseVersion: item.version,
+        caseStatus: item.status, correction,
+      };
+    }
+  }
+  return fail('not_found', 'Correction was not found at this station', 404);
 }
 
 export function stationInventory(view: View, actor: Actor) {
@@ -234,10 +449,20 @@ export function stationCalendar(view: View, actor: Actor, from: string, until: s
     .filter(item => item.station === actor.station && item.startsAt < until && item.endsAt > from)
     .filter(item => actor.role !== 'assessor' || item.specialist === actor.id)
     .sort(compareSlots)
-    .map(item => ({
-      id: item.id, startsAt: item.startsAt, endsAt: item.endsAt, specialist: item.specialist,
-      kinds: item.kinds, status: item.status, caseId: item.caseId, version: item.version,
-    }));
+    .map(item => {
+      const linkedCase = item.caseId ? view.cases.get(item.caseId) : undefined;
+      const activeCorrection = linkedCase
+        ? (linkedCase.corrections ?? []).filter(correction => correction.status === 'pending').at(-1)
+        : undefined;
+      return {
+        id: item.id, startsAt: item.startsAt, endsAt: item.endsAt, specialist: item.specialist,
+        kinds: item.kinds, status: item.status, caseId: item.caseId, version: item.version,
+        caseStatus: linkedCase?.status,
+        correctionStatus: activeCorrection?.status ??
+          (linkedCase?.pendingRefitCorrectionId ? 'confirmed-refit' : undefined),
+        correctionId: activeCorrection?.id ?? linkedCase?.pendingRefitCorrectionId,
+      };
+    });
 }
 
 export function caseHistory(view: View, actor: Actor, id: string) {

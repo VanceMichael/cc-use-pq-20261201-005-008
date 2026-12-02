@@ -3,7 +3,7 @@ import {createServer} from 'node:http';
 import type {IncomingMessage, Server, ServerResponse} from 'node:http';
 import {DeskError, fail, instant, key, object, staffRoles, choice, text} from './contracts.js';
 import type {Actor} from './contracts.js';
-import {candidatePlans, caseDetail, caseHistory, stationCalendar, stationInventory, workQueue} from './planning.js';
+import {candidatePlans, caseCorrections, caseDetail, caseHistory, correctionLookup, listCorrections, stationCalendar, stationInventory, workQueue} from './planning.js';
 import {execute} from './station.js';
 import type {JournalStore} from './state.js';
 import {allocationWorklist, assetHistory, exceptionDesk, stationActivity} from './reporting.js';
@@ -175,12 +175,31 @@ function getRoute(store: JournalStore, actor: Actor, url: URL, now: string): unk
   if (url.pathname === '/reports/allocations') {
     return {contentType: 'text/csv', text: allocationWorklist(view, actor, now)};
   }
+  if (url.pathname === '/corrections') {
+    const status = singleParameter(url, 'status');
+    const scope = singleParameter(url, 'scope');
+    if (status !== undefined && !['pending', 'confirmed', 'withdrawn'].includes(status)) {
+      return fail('invalid_filter', 'Correction status must be pending, confirmed or withdrawn', 400);
+    }
+    if (scope !== undefined && !['appointment', 'follow-up'].includes(scope)) {
+      return fail('invalid_filter', 'Correction scope must be appointment or follow-up', 400);
+    }
+    return listCorrections(view, actor, {
+      status: status as 'pending' | 'confirmed' | 'withdrawn' | undefined,
+      scope: scope as 'appointment' | 'follow-up' | undefined,
+    });
+  }
+  const correction = /^\/corrections\/([^/]+)$/.exec(url.pathname);
+  if (correction?.[1]) {
+    const id = key({id: correction[1]}, 'id');
+    return correctionLookup(view, actor, id);
+  }
   const asset = /^\/stock\/([^/]+)\/history$/.exec(url.pathname);
   if (asset?.[1]) {
     const id = key({id: asset[1]}, 'id');
     return {sequence: view.sequence, assetId: id, items: assetHistory(view, actor, id)};
   }
-  const target = /^\/cases\/([^/]+)(?:\/(plans|history))?$/.exec(url.pathname);
+  const target = /^\/cases\/([^/]+)(?:\/(plans|history|corrections|correction))?$/.exec(url.pathname);
   if (!target?.[1]) {
     return fail('not_found', 'Unknown endpoint', 404);
   }
@@ -194,6 +213,9 @@ function getRoute(store: JournalStore, actor: Actor, url: URL, now: string): unk
   }
   if (target[2] === 'history') {
     return {caseId: id, sequence: view.sequence, items: caseHistory(view, actor, id)};
+  }
+  if (target[2] === 'corrections' || target[2] === 'correction') {
+    return caseCorrections(view, actor, id);
   }
   return caseDetail(view, actor, id, now);
 }

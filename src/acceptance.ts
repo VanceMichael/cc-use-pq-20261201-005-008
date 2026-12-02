@@ -134,6 +134,90 @@ async function accept(): Promise<void> {
     const returns = await get<{items: {status: string}[]}>('stock', '/stock');
     assert.equal(returns.items[0]?.status, 'maintenance');
     checks.push({name: 'return', observed: 'Returned stock stayed out of circulation while a withdrawal notice was open'});
+
+    // --- Assessment correction: new door-width requirement on a booked case ---
+    now = '2026-10-07T07:30:00.000Z';
+    await command('stock', 'registerAsset', {
+      id: 'base-walker', serial: 'base-serial-corr', kind: 'walker', widthMm: 500,
+      loadKg: 190, features: ['brake'],
+    });
+    await command('stock', 'inspect', {
+      assetId: 'base-walker', assetVersion: 1, passed: true, note: 'Base walker checked',
+    });
+    await command('stock', 'registerAsset', {
+      id: 'wide-walker', serial: 'wide-serial-corr', kind: 'walker', widthMm: 620,
+      loadKg: 220, features: ['brake'],
+    });
+    await command('stock', 'inspect', {
+      assetId: 'wide-walker', assetVersion: 1, passed: true, note: 'Wide walker checked',
+    });
+    await command('assessor', 'addSlot', {
+      id: 'slot-corr-1', specialist: 'assessor', kinds: ['walker'],
+      startsAt: '2026-10-07T08:00:00.000Z', endsAt: '2026-10-07T08:30:00.000Z',
+    });
+    await command('intake', 'openCase', {
+      id: 'correction-case',
+      applicant: {reference: 'door-9', contactChannel: 'family phone', district: 'north-village'},
+      requestedKind: 'walker', priority: 'routine', targetAt: '2026-10-07T12:00:00.000Z',
+    });
+    await command('assessor', 'assess', {
+      caseId: 'correction-case', caseVersion: 1, evidence: 'Original doorway measure',
+      profile: {kind: 'walker', minWidthMm: 450, maxWidthMm: 520, loadKg: 100, requiredFeatures: ['brake']},
+    });
+    await command('intake', 'reserve', {
+      caseId: 'correction-case', caseVersion: 2, assetId: 'base-walker', assetVersion: 2,
+      slotId: 'slot-corr-1', slotVersion: 1,
+    });
+    const recordedCorrection = await command('intake', 'recordCorrection', {
+      correctionId: 'corr-1', caseId: 'correction-case', caseVersion: 3,
+      reason: 'Family reports the doorway is now only 560mm clear',
+      profile: {kind: 'walker', minWidthMm: 560, maxWidthMm: 640, loadKg: 150, requiredFeatures: ['brake']},
+      source: 'family-call',
+    });
+    assert.equal(recordedCorrection.status, 'reserved');
+    now = '2026-10-07T08:02:00.000Z';
+    const blockedFit = await command('assessor', 'fit', {
+      caseId: 'correction-case', caseVersion: 4, satisfactory: true, evidence: 'Old basis attempt',
+    }, 409);
+    assert.equal(blockedFit.error, 'correction_pending');
+    const confirmedCorrection = await command('assessor', 'confirmCorrection', {
+      correctionId: 'corr-1', caseId: 'correction-case', caseVersion: 4,
+      note: 'Re-measured doorway 560-640mm',
+    });
+    assert.equal(confirmedCorrection.status, 'awaiting-replacement');
+    const correctionDetail = await get<{
+      status: string;
+      hold?: {assetId?: string; slotId: string};
+      corrections: {status: string; decision: string}[];
+    }>('intake', '/cases/correction-case');
+    assert.equal(correctionDetail.status, 'awaiting-replacement');
+    assert.equal(correctionDetail.hold?.assetId, undefined);
+    assert.equal(correctionDetail.hold?.slotId, 'slot-corr-1');
+    assert.equal(correctionDetail.corrections[0]?.decision, 'await-replacement');
+    const correctionPlans = await get<{retainedCandidates: {assetId: string}[]}>('intake',
+      '/cases/correction-case/plans');
+    assert.deepEqual(correctionPlans.retainedCandidates.map(candidate => candidate.assetId), ['wide-walker']);
+    await command('intake', 'bindReplacement', {
+      caseId: 'correction-case', caseVersion: 5, correctionId: 'corr-1',
+      assetId: 'wide-walker', assetVersion: 2,
+    });
+    now = '2026-10-07T08:05:00.000Z';
+    await command('assessor', 'fit', {
+      caseId: 'correction-case', caseVersion: 6, satisfactory: true, evidence: 'Wide walker accepted at the new doorway',
+    });
+    await command('dispatch', 'handover', {
+      caseId: 'correction-case', caseVersion: 7, serial: 'wide-serial-corr',
+      dueAt: '2026-10-21T00:00:00.000Z', receipt: 'delivery-corr-1',
+    });
+    const deliveredCorrection = await get<{status: string; corrections: {status: string}[]}>('dispatch',
+      '/cases/correction-case');
+    assert.equal(deliveredCorrection.status, 'on-loan');
+    assert.equal(deliveredCorrection.corrections[0]?.status, 'confirmed');
+    checks.push({
+      name: 'correction',
+      observed: 'Pending correction gated fitting; confirmation kept the specialist slot, swapped to a current matching asset and left a traceable basis',
+    });
+
     await close();
     store = new JournalStore(journal);
     server = await listen();

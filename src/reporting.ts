@@ -165,11 +165,12 @@ function inspectionTask(item: Asset): InspectionTask | undefined {
 function expiredReservations(cases: readonly CaseRecord[], at: string) {
   return cases.flatMap(item => {
     const hold = item.hold;
-    if (item.status !== 'reserved' || !hold || hold.expiresAt > at) {
+    if (!['reserved', 'awaiting-replacement'].includes(item.status) || !hold || hold.expiresAt > at) {
       return [];
     }
     return [{
       id: item.id, version: item.version, assetId: hold.assetId, slotId: hold.slotId, deadline: hold.expiresAt,
+      awaitingReplacement: item.status === 'awaiting-replacement',
     }];
   }).sort((a, b) => a.deadline.localeCompare(b.deadline) || compareId(a, b));
 }
@@ -190,10 +191,46 @@ function unusedSessions(slots: readonly Slot[], at: string) {
 }
 
 export function exceptionDesk(view: View, actor: Actor, at: string) {
-  assertRole(actor, 'supervisor', 'stock', 'intake', 'dispatch');
+  assertRole(actor, 'supervisor', 'stock', 'intake', 'dispatch', 'assessor');
   const cases = [...view.cases.values()].filter(item => item.station === actor.station);
   const assets = [...view.assets.values()].filter(item => item.station === actor.station);
   const slots = [...view.slots.values()].filter(item => item.station === actor.station);
+  const correctionRows = cases.flatMap(item =>
+    (item.corrections ?? []).map(correction => ({item, correction})));
+  const correctionSummary = ({item, correction}: {item: CaseRecord; correction: NonNullable<CaseRecord['corrections']>[number]}) => ({
+    caseId: item.id,
+    caseVersion: item.version,
+    caseStatus: item.status,
+    correctionId: correction.id,
+    seq: correction.seq,
+    status: correction.status,
+    scope: correction.scope,
+    decision: correction.decision,
+    reason: correction.reason,
+    profile: correction.profile,
+    reportedAt: correction.reportedAt,
+    reportedBy: correction.reportedBy,
+  });
+  const pendingCorrections = correctionRows
+    .filter(({correction}) => correction.status === 'pending' && correction.scope === 'appointment')
+    .map(correctionSummary);
+  const followUpCorrections = correctionRows
+    .filter(({correction}) => correction.scope === 'follow-up' && correction.status === 'pending')
+    .map(correctionSummary);
+  const awaitingReplacement = cases
+    .filter(item => item.status === 'awaiting-replacement')
+    .map(item => ({
+      id: item.id, version: item.version, slotId: item.hold?.slotId,
+      expiresAt: item.hold?.expiresAt,
+      commitmentExpired: Boolean(item.hold && item.hold.expiresAt <= at),
+      latestCorrectionId: (item.corrections ?? []).at(-1)?.id,
+    }));
+  const refitPending = cases
+    .filter(item => Boolean(item.pendingRefitCorrectionId))
+    .map(item => ({
+      id: item.id, version: item.version, correctionId: item.pendingRefitCorrectionId,
+      slotId: item.hold?.slotId, assetId: item.hold?.assetId,
+    }));
   return {
     at,
     sequence: view.sequence,
@@ -207,6 +244,14 @@ export function exceptionDesk(view: View, actor: Actor, at: string) {
           const task = inspectionTask(asset);
           return task ? [task] : [];
         }) : [],
+    pendingCorrections: actor.role === 'supervisor' || actor.role === 'assessor'
+      ? pendingCorrections : [],
+    followUpCorrections: actor.role === 'supervisor' || actor.role === 'dispatch'
+      ? followUpCorrections : [],
+    awaitingReplacement: actor.role === 'supervisor' || actor.role === 'intake'
+      ? awaitingReplacement : [],
+    refitPending: actor.role === 'supervisor' || actor.role === 'assessor' || actor.role === 'dispatch'
+      ? refitPending : [],
   };
 }
 

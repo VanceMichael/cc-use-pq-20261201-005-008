@@ -31,19 +31,21 @@ function appointmentAfterRelease(slot: Slot, at: string): Slot {
 
 function releaseRecords(view: View, item: CaseRecord, cx: CommandContext): Change[] {
   const hold = present(item.hold, 'Allocation');
-  const asset = assetAt(view, hold.assetId, cx.actor);
+  const changes: Change[] = [];
+  if (hold.assetId) {
+    const asset = assetAt(view, hold.assetId, cx.actor);
+    changes.push({kind: 'asset', value: {...asset, version: asset.version + 1, status: 'available', caseId: undefined}});
+  }
   const slot = slotAt(view, hold.slotId, cx.actor);
-  return [
-    {kind: 'asset', value: {...asset, version: asset.version + 1, status: 'available', caseId: undefined}},
-    {kind: 'slot', value: appointmentAfterRelease(slot, cx.now)},
-  ];
+  changes.push({kind: 'slot', value: appointmentAfterRelease(slot, cx.now)});
+  return changes;
 }
 
 export function expire(view: View, cx: CommandContext, row: JsonObject): Pending {
   assertRole(cx.actor, 'intake', 'supervisor');
   const item = current(caseAt(view, key(row, 'caseId'), cx.actor), row, 'caseVersion');
   const hold = item.hold;
-  if (item.status !== 'reserved' || !hold || cx.now < hold.expiresAt) {
+  if (!['reserved', 'awaiting-replacement'].includes(item.status) || !hold || cx.now < hold.expiresAt) {
     return fail('expiry_not_due', 'The applicant can still use this reservation');
   }
   const revised: CaseRecord = {
@@ -115,9 +117,13 @@ export function withdrawAsset(view: View, cx: CommandContext, row: JsonObject): 
   } else if (attached) {
     const hold = present(attached.hold, 'Allocation');
     const slot = slotAt(view, hold.slotId, cx.actor);
+    const preservedFittings = attached.fitting
+      ? [...(attached.fittingHistory ?? []), attached.fitting]
+      : (attached.fittingHistory ?? []);
     changes.push({kind: 'case', value: {
       ...attached, status: 'assessed', version: attached.version + 1,
-      hold: undefined, fitting: undefined,
+      hold: undefined, fitting: undefined, fittingHistory: preservedFittings,
+      pendingRefitCorrectionId: undefined,
     }});
     if (slot.status === 'held') {
       changes.push({kind: 'slot', value: appointmentAfterRelease(slot, cx.now)});
@@ -172,7 +178,9 @@ export function redirect(view: View, cx: CommandContext, row: JsonObject): Pendi
   const reason = text(row, 'reason', 500);
   const revised: CaseRecord = {
     ...item, version: item.version + 1, station: newStation,
-    status: 'open', assessment: undefined, hold: undefined, fitting: undefined,
+    status: 'open', assessment: undefined, assessmentHistory: [],
+    hold: undefined, fitting: undefined, fittingHistory: [],
+    pendingRefitCorrectionId: undefined, corrections: [],
   };
   const changes: Change[] = [{kind: 'case', value: revised}];
   if (item.hold) {
@@ -199,10 +207,14 @@ export function cancelFitting(view: View, cx: CommandContext, row: JsonObject): 
   if (cx.actor.role === 'assessor' && cx.actor.id !== item.fitting.assessor) {
     return fail('forbidden', 'Only the specialist who recorded the fitting can cancel it', 403);
   }
-  const asset = assetAt(view, item.hold.assetId, cx.actor);
+  const asset = assetAt(view, present(item.hold.assetId, 'Allocation asset'), cx.actor);
   const reason = text(row, 'reason', 500);
+  const preservedFittings = item.fitting
+    ? [...(item.fittingHistory ?? []), item.fitting]
+    : (item.fittingHistory ?? []);
   const revised: CaseRecord = {
     ...item, version: item.version + 1, status: 'assessed', hold: undefined, fitting: undefined,
+    fittingHistory: preservedFittings, pendingRefitCorrectionId: undefined,
   };
   return result(cx, 'fitting-cancelled', revised, {caseId: item.id, assetId: asset.id, reason}, [
     {kind: 'case', value: revised},

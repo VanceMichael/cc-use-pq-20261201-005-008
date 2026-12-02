@@ -83,15 +83,21 @@ function advanced<T extends {id: string; version: number}>(
 function validateLinks(view: View): void {
   for (const item of view.cases.values()) {
     const link = item.hold;
+    const allocatedStatuses: readonly CaseRecord['status'][] = [
+      'reserved', 'awaiting-replacement', 'fitting', 'on-loan', 'returning',
+    ];
     if (!link) {
-      if (['reserved', 'fitting', 'on-loan', 'returning'].includes(item.status)) {
+      if (allocatedStatuses.includes(item.status)) {
         throw new Error('Case lost its allocation: ' + item.id);
       }
       continue;
     }
-    const asset = present(view.assets.get(link.assetId), 'Linked asset');
     const slot = present(view.slots.get(link.slotId), 'Linked appointment');
-    if (asset.station !== item.station || slot.station !== item.station) {
+    const asset = link.assetId ? present(view.assets.get(link.assetId), 'Linked asset') : undefined;
+    if (asset && asset.station !== item.station) {
+      throw new Error('Allocation crosses stations: ' + item.id);
+    }
+    if (slot.station !== item.station) {
       throw new Error('Allocation crosses stations: ' + item.id);
     }
     if (item.status === 'closed') {
@@ -100,13 +106,22 @@ function validateLinks(view: View): void {
     if (!item.assessment || item.assessment.revision !== link.assessmentRevision) {
       throw new Error('Allocation lost assessment revision: ' + item.id);
     }
-    if (asset.caseId !== item.id || slot.caseId !== item.id) {
+    if (slot.caseId !== item.id || (asset && asset.caseId !== item.id)) {
       throw new Error('Allocation points to unrelated records: ' + item.id);
+    }
+    if (item.status === 'awaiting-replacement') {
+      if (link.assetId || asset) {
+        throw new Error('Replacement wait must retain only the appointment: ' + item.id);
+      }
+      if (slot.status !== 'held') {
+        throw new Error('Retained appointment must stay held: ' + item.id);
+      }
+      continue;
     }
     const assetByCase: Record<string, string> = {
       reserved: 'held', fitting: 'held', 'on-loan': 'on-loan', returning: 'inspection',
     };
-    if (asset.status !== assetByCase[item.status]) {
+    if (!asset || asset.status !== assetByCase[item.status]) {
       throw new Error('Asset and case disagree: ' + item.id);
     }
     if (slot.status !== (item.status === 'reserved' ? 'held' : 'used')) {
